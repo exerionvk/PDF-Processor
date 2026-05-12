@@ -8,7 +8,9 @@ namespace ApiGateway.Controllers;
 [Route("api/pdfs")]
 public class PdfsController(
     IPdfRepository repository,
-    IFileStorageService storage) : ControllerBase
+    IFileStorageService storage,
+    IRabbitMqPublisher publisher,
+    ILogger<PdfsController> logger) : ControllerBase
 {
     private const long MaxFileSizeBytes = 50 * 1024 * 1024; // 50 МБ
 
@@ -26,21 +28,38 @@ public class PdfsController(
             return BadRequest(new { error = "Файл превышает допустимый размер 50 МБ" });
 
         var documentId = Guid.NewGuid();
+
+        // 1. Сохраняем файл на диск
         var (filePath, fileSize) = await storage.SaveAsync(file, documentId);
 
+        // 2. Записываем метаданные в БД
         var document = await repository.CreateAsync(new PdfDocument
         {
             Id       = documentId,
             FileName = file.FileName,
             FilePath = filePath,
-            FileSize = fileSize
+            FileSize = fileSize,
+            Status   = ProcessingStatus.Pending
         });
+
+        // 3. Публикуем задачу в RabbitMQ
+        publisher.Publish(new ProcessingMessage
+        {
+            DocumentId = document.Id,
+            FilePath   = filePath,
+            FileName   = file.FileName
+        });
+
+        logger.LogInformation(
+            "Документ {DocumentId} ({FileName}) принят и поставлен в очередь",
+            document.Id, file.FileName);
 
         return CreatedAtAction(nameof(GetText), new { id = document.Id }, new PdfDocumentDto
         {
             Id        = document.Id,
             FileName  = document.FileName,
             FileSize  = document.FileSize,
+            Status    = document.Status.ToString(),
             CreatedAt = document.CreatedAt,
             UpdatedAt = document.UpdatedAt
         });
@@ -64,8 +83,20 @@ public class PdfsController(
         var result = new PdfContentDto
         {
             DocumentId = document.Id,
-            FileName   = document.FileName
+            FileName   = document.FileName,
+            Status     = document.Status.ToString()
         };
+
+        if (document.Status == ProcessingStatus.Completed)
+        {
+            var content    = await repository.GetContentAsync(id);
+            result.Text      = content?.Text;
+            result.PageCount = content?.PageCount;
+        }
+        else if (document.Status == ProcessingStatus.Failed)
+        {
+            result.Text = document.Error;
+        }
 
         return Ok(result);
     }
